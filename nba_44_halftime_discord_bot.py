@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Set
 
@@ -216,6 +217,8 @@ class NBAAlertBot(commands.Bot):
         self.odds_events_cache: List[dict] = []
         self.odds_events_cache_cycle: int = 0
         self.poll_cycle: int = 0
+        self.cdn_blocked_until = 0.0
+        self.espn_blocked_until = 0.0
 
     async def setup_hook(self) -> None:
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
@@ -268,8 +271,8 @@ class NBAAlertBot(commands.Bot):
                     log.info("Skipping duplicate hit %s", hit.dedupe_key)
                     continue
 
-                self.alerted.add(hit.dedupe_key)
-                await self.send_player_alert(channel, hit)
+                if await self.send_player_alert(channel, hit):
+                    self.alerted.add(hit.dedupe_key)
 
         except Exception:
             log.exception("poll_live_games crashed this cycle")
@@ -290,58 +293,113 @@ class NBAAlertBot(commands.Bot):
                 await channel.send(embed=embed)
 
             log.info("Sent alert for %s", hit.dedupe_key)
+            return True
         except Exception:
             log.exception("Failed to send alert for %s", hit.dedupe_key)
+            return False
 
     @poll_live_games.before_loop
     async def before_poll(self) -> None:
         await self.wait_until_ready()
 
-    async def fetch_live_box_score_json(self, game_id: str) -> dict:
+    async def request_json(self, url: str, source: str, params=None):
         assert self.session is not None
-        url = f"https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json"
-
-        async with self.session.get(url, headers=NBA_CDN_HEADERS) as resp:
-            text = await resp.text()
-            if resp.status != 200:
-                raise RuntimeError(f"Live boxscore API error {resp.status}: {text[:300]}")
-            log.info("Fetched box score for game %s", game_id)
-            return await resp.json()
+        until_attr = "espn_blocked_until" if source == "ESPN" else "cdn_blocked_until"
+        if time.monotonic() < getattr(self, until_attr):
+            return None
+        try:
+            async with self.session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+                raw = await resp.text()
+                if resp.status in (403, 429):
+                    try:
+                        delay = float(resp.headers.get("Retry-After", "120"))
+                    except ValueError:
+                        delay = 120
+                    delay = max(60, min(delay, 900))
+                    setattr(self, until_attr, time.monotonic() + delay)
+                    log.warning("%s HTTP %s; pausing source for %.0fs", source, resp.status, delay)
+                    return None
+                if resp.status != 200:
+                    log.warning("%s HTTP %s: %s", source, resp.status, raw[:120])
+                    return None
+                return json.loads(raw)  # ESPN/NBA sometimes use text/plain
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            log.exception("%s fetch failed", source)
+            return None
 
     async def fetch_live_scoreboard_games(self) -> List[dict]:
-        assert self.session is not None
+        # ESPN is primary; NBA CDN is only a fallback.
+        data = await self.request_json(
+            "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard", "ESPN"
+        )
+        if data is not None:
+            games = []
+            for event in data.get("events", []):
+                comp = (event.get("competitions") or [{}])[0]
+                sides = {x.get("homeAway"): x.get("team", {}) for x in comp.get("competitors", [])}
+                st = event.get("status", {})
+                games.append({
+                    "gameId": str(event.get("id", "")),
+                    "homeTeam": {"teamTricode": sides.get("home", {}).get("abbreviation", "")},
+                    "awayTeam": {"teamTricode": sides.get("away", {}).get("abbreviation", "")},
+                    "period": st.get("period", 0),
+                    "gameClock": st.get("displayClock", ""),
+                    "gameStatusText": st.get("type", {}).get("shortDetail", ""),
+                    "_source": "ESPN",
+                })
+            log.info("ESPN scoreboard: %d games", len(games))
+            return games
+        data = await self.request_json(
+            "https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json", "NBA CDN"
+        )
+        games = data.get("scoreboard", {}).get("games", []) if data else []
+        log.info("NBA CDN fallback: %d games", len(games))
+        return games
 
-        url = "https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json"
-
-        try:
-            async with self.session.get(url, headers=NBA_CDN_HEADERS) as resp:
-                text = await resp.text()
-
-                if resp.status == 429:
-                    log.warning("NBA scoreboard rate limited (429)")
-                    return []
-
-                if resp.status != 200:
-                    log.warning("NBA scoreboard HTTP %s: %s", resp.status, text[:300])
-                    return []
-
-                if not text.strip():
-                    log.warning("NBA scoreboard returned empty response")
-                    return []
-
-                try:
-                    data = json.loads(text)
-                except Exception:
-                    log.exception("NBA scoreboard returned invalid JSON: %s", text[:300])
-                    return []
-
-                games = data.get("scoreboard", {}).get("games", [])
-                log.info("Fetched %s live NBA games from CDN scoreboard", len(games))
-                return games
-
-        except Exception:
-            log.exception("Failed fetching live NBA scoreboard")
-            return []
+    async def fetch_live_box_score_json(self, game_id: str, source: str = "ESPN") -> dict:
+        if source != "ESPN":
+            return await self.request_json(
+                f"https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json", "NBA CDN"
+            ) or {}
+        data = await self.request_json(
+            "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/summary",
+            "ESPN", params={"event": game_id},
+        )
+        if data is None:
+            return {}
+        result = {"game": {"homeTeam": {"players": []}, "awayTeam": {"players": []}}}
+        for group in data.get("boxscore", {}).get("players", []):
+            team = group.get("team", {})
+            home = False
+            # ESPN summary includes competitor homeAway in header.
+            for c in data.get("header", {}).get("competitions", [{}])[0].get("competitors", []):
+                if str(c.get("team", {}).get("id")) == str(team.get("id")):
+                    home = c.get("homeAway") == "home"
+                    break
+            key = "homeTeam" if home else "awayTeam"
+            for stat_group in group.get("statistics", []):
+                labels = [str(v).upper() for v in (stat_group.get("labels") or stat_group.get("keys") or [])]
+                for item in stat_group.get("athletes", []):
+                    athlete = item.get("athlete", {})
+                    values = dict(zip(labels, item.get("stats", [])))
+                    def integer(*names):
+                        for name in names:
+                            val = values.get(name)
+                            if val is not None:
+                                try: return int(float(val))
+                                except (ValueError, TypeError): pass
+                        return 0
+                    three = str(values.get("3PT", values.get("3PM-A", "0")))
+                    threes = int(three.split("-")[0]) if three.split("-")[0].isdigit() else integer("3PM")
+                    result["game"][key]["players"].append({
+                        "personId": str(athlete.get("id", "")),
+                        "firstName": athlete.get("firstName", ""),
+                        "familyName": athlete.get("lastName", athlete.get("displayName", "")),
+                        "statistics": {"assists": integer("AST"), "reboundsTotal": integer("REB"),
+                                       "points": integer("PTS"), "threePointersMade": threes,
+                                       "minutes": str(values.get("MIN", ""))},
+                    })
+        return result
 
     async def find_alert_hits(self) -> List[PlayerHit]:
         try:
@@ -374,7 +432,7 @@ class NBAAlertBot(commands.Bot):
                 continue
 
             try:
-                box = await self.fetch_live_box_score_json(game_id)
+                box = await self.fetch_live_box_score_json(game_id, game.get("_source", "NBA CDN"))
             except Exception:
                 log.exception("Could not fetch live box score for game %s", game_id)
                 continue
