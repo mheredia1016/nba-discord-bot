@@ -56,20 +56,19 @@ DEBUG_STATS = os.getenv("DEBUG_STATS", "false").lower() == "true"
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 ODDS_API_BASE = "https://api.the-odds-api.com/v4/sports/basketball_nba"
 
-NBA_CDN_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
+DATA_HEADERS = {
     "Accept": "application/json,text/plain,*/*",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Origin": "https://www.nba.com",
-    "Referer": "https://www.nba.com/",
+    "User-Agent": "NBAAlertsBot/1.0",
 }
+TEAM_ALIASES = {"NY": "NYK", "SA": "SAS", "GS": "GSW", "NO": "NOP", "UTAH": "UTA", "WSH": "WAS", "BKN": "BKN", "BRK": "BKN"}
+
+def normalize_team(value):
+    value = str(value or "").upper()
+    return TEAM_ALIASES.get(value, value)
+
 
 TEAM_FILTER = {
-    team.strip().upper()
+    normalize_team(team.strip())
     for team in os.getenv("TEAM_FILTER", "").split(",")
     if team.strip()
 }
@@ -98,6 +97,7 @@ class PlayerHit:
     game_clock: str
     matchup: str
     alert_type: str
+    source: str = "ESPN"
 
     @property
     def dedupe_key(self) -> str:
@@ -150,7 +150,7 @@ def build_alert_embed(hit: PlayerHit, odds_pick: Optional[OddsPick] = None) -> d
             tag = ""
 
         if tag:
-            stat_line += f"\\n{tag}"
+            stat_line += f"\n{tag}"
 
         subtitle = "Early activity"
     elif hit.alert_type == "q2-stat-watch":
@@ -222,6 +222,8 @@ class NBAAlertBot(commands.Bot):
         self.source_failures = {}
         self.scoreboard_available = False
         self.boxscore_failures = 0
+        self.next_scoreboard_poll = 0.0
+        self.provider_status = {}
 
     async def setup_hook(self) -> None:
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
@@ -235,14 +237,10 @@ class NBAAlertBot(commands.Bot):
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s)", self.user, self.user.id if self.user else "?")
 
-    async def fetch_player_photo_bytes(self, player_id: str, team_abbr: str) -> Optional[bytes]:
+    async def fetch_player_photo_bytes(self, player_id: str, team_abbr: str, source: str) -> Optional[bytes]:
         """Try ESPN headshot, NBA headshot, then ESPN team logo."""
         assert self.session is not None
-        urls = [
-            f"https://a.espncdn.com/i/headshots/nba/players/full/{player_id}.png",
-            get_player_photo_url(player_id),
-            get_team_logo_url(team_abbr),
-        ]
+        urls = [f"https://a.espncdn.com/i/headshots/nba/players/full/{player_id}.png" if source == "ESPN" else get_player_photo_url(player_id), get_team_logo_url(team_abbr)]
         for url in urls:
             try:
                 async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
@@ -262,6 +260,8 @@ class NBAAlertBot(commands.Bot):
     @tasks.loop(seconds=POLL_SECONDS)
     async def poll_live_games(self) -> None:
         try:
+            if time.monotonic() < self.next_scoreboard_poll:
+                return
             self.poll_cycle += 1
             log.info("Polling cycle started")
 
@@ -307,7 +307,7 @@ class NBAAlertBot(commands.Bot):
         embed = build_alert_embed(hit, odds_pick)
 
         try:
-            photo_bytes = await self.fetch_player_photo_bytes(hit.player_id, hit.team_abbr)
+            photo_bytes = await self.fetch_player_photo_bytes(hit.player_id, hit.team_abbr, hit.source)
 
             if photo_bytes:
                 file = discord.File(fp=io.BytesIO(photo_bytes), filename=f"player_{hit.player_id}.png")
@@ -333,8 +333,9 @@ class NBAAlertBot(commands.Bot):
         if time.monotonic() < getattr(self, until_attr):
             return None
         try:
-            async with self.session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=12)) as resp:
-                raw = await resp.text()
+            async with self.session.get(url, params=params, headers=DATA_HEADERS, timeout=aiohttp.ClientTimeout(total=12)) as resp:
+                raw = await resp.text(errors="replace")
+                self.provider_status[source] = f"HTTP {resp.status}"
                 if resp.status in (403, 429):
                     failures = self.source_failures.get(source, 0) + 1
                     self.source_failures[source] = failures
@@ -345,6 +346,7 @@ class NBAAlertBot(commands.Bot):
                         pass
                     setattr(self, until_attr, time.monotonic() + delay)
                     log.warning("%s HTTP %s; pausing source for %.0fs", source, resp.status, delay)
+                    log.warning("%s denial details: server=%r content-type=%r body=%r", source, resp.headers.get("Server"), resp.headers.get("Content-Type"), raw[:500])
                     return None
                 if resp.status != 200:
                     log.warning("%s HTTP %s: %s", source, resp.status, raw[:120])
@@ -355,6 +357,7 @@ class NBAAlertBot(commands.Bot):
                 self.source_failures[source] = 0
                 return data
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+            self.provider_status[source] = "request failed"
             log.exception("%s fetch failed", source)
             return None
 
@@ -435,6 +438,8 @@ class NBAAlertBot(commands.Bot):
                                        "points": integer("PTS"), "threePointersMade": threes,
                                        "minutes": str(values.get("MIN", ""))},
                     })
+        if not all(result["game"][side]["players"] for side in ("homeTeam", "awayTeam")):
+            return {}
         return result
 
     async def find_alert_hits(self) -> List[PlayerHit]:
@@ -445,6 +450,8 @@ class NBAAlertBot(commands.Bot):
             return []
 
         hits: List[PlayerHit] = []
+        if self.scoreboard_available and not any(g.get("gameStatus") == 2 and int(g.get("period") or 0) <= 2 for g in games):
+            self.next_scoreboard_poll = time.monotonic() + 60
 
         for game in games:
             game_id = str(game.get("gameId", ""))
@@ -453,8 +460,8 @@ class NBAAlertBot(commands.Bot):
 
             home_team = game.get("homeTeam", {}) or {}
             away_team = game.get("awayTeam", {}) or {}
-            home_abbr = (home_team.get("teamTricode") or "HOME").upper()
-            away_abbr = (away_team.get("teamTricode") or "AWAY").upper()
+            home_abbr = normalize_team(home_team.get("teamTricode") or "HOME")
+            away_abbr = normalize_team(away_team.get("teamTricode") or "AWAY")
 
             if TEAM_FILTER and home_abbr not in TEAM_FILTER and away_abbr not in TEAM_FILTER:
                 continue
@@ -540,6 +547,7 @@ class NBAAlertBot(commands.Bot):
                         game_period=period,
                         game_clock=clock,
                         matchup=matchup,
+                        source=game.get("_source", "NBA CDN"),
                     )
 
                     if early_watch:
@@ -774,7 +782,8 @@ async def health(ctx: commands.Context) -> None:
         f"Watching live NBA games every {POLL_SECONDS}s. "
         f"Team filter: {', '.join(sorted(TEAM_FILTER)) or 'none'}. "
         f"Debug stats: {DEBUG_STATS}. "
-        f"Odds API: {'set' if bool(ODDS_API_KEY) else 'missing'}."
+        f"Odds API: {'set' if bool(ODDS_API_KEY) else 'missing'}. "
+        f"Providers: {bot.provider_status or 'not checked yet'}."
     )
 
 
