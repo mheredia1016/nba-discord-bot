@@ -219,6 +219,9 @@ class NBAAlertBot(commands.Bot):
         self.poll_cycle: int = 0
         self.cdn_blocked_until = 0.0
         self.espn_blocked_until = 0.0
+        self.source_failures = {}
+        self.scoreboard_available = False
+        self.boxscore_failures = 0
 
     async def setup_hook(self) -> None:
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
@@ -232,17 +235,29 @@ class NBAAlertBot(commands.Bot):
     async def on_ready(self) -> None:
         log.info("Logged in as %s (%s)", self.user, self.user.id if self.user else "?")
 
-    async def fetch_player_photo_bytes(self, player_id: str) -> Optional[bytes]:
+    async def fetch_player_photo_bytes(self, player_id: str, team_abbr: str) -> Optional[bytes]:
+        """Try ESPN headshot, NBA headshot, then ESPN team logo."""
         assert self.session is not None
-        try:
-            async with self.session.get(get_player_photo_url(player_id)) as resp:
-                if resp.status == 200:
-                    return await resp.read()
-                log.info("No player photo for %s (status %s)", player_id, resp.status)
-                return None
-        except Exception:
-            log.exception("Failed to fetch player photo for %s", player_id)
-            return None
+        urls = [
+            f"https://a.espncdn.com/i/headshots/nba/players/full/{player_id}.png",
+            get_player_photo_url(player_id),
+            get_team_logo_url(team_abbr),
+        ]
+        for url in urls:
+            try:
+                async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status != 200:
+                        log.info("Image unavailable (%s): %s", resp.status, url)
+                        continue
+                    data = await resp.read()
+                    content_type = resp.headers.get("Content-Type", "").lower()
+                    if data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\xff\xd8\xff") or "image/" in content_type:
+                        if len(data) > 100:
+                            return data
+                    log.warning("Image response was not an image: %s", url)
+            except Exception as exc:
+                log.warning("Image fetch failed for %s: %s", url, exc)
+        return None
 
     @tasks.loop(seconds=POLL_SECONDS)
     async def poll_live_games(self) -> None:
@@ -254,8 +269,18 @@ class NBAAlertBot(commands.Bot):
                 log.warning("DISCORD_CHANNEL_ID is not set. Skipping poll.")
                 return
 
+            if time.monotonic() < min(self.espn_blocked_until, self.cdn_blocked_until):
+                return
+            self.scoreboard_available = False
+            self.boxscore_failures = 0
             hits = await self.find_alert_hits()
-            log.info("Found %s qualifying hits this cycle", len(hits))
+            if not self.scoreboard_available:
+                log.warning("Live scoreboard unavailable; alerts skipped (not zero qualifying players)")
+                return
+            if self.boxscore_failures:
+                log.warning("Partial live data: %s box scores unavailable; %s qualifying hits from available games", self.boxscore_failures, len(hits))
+            else:
+                log.info("Found %s qualifying hits this cycle", len(hits))
 
             if not hits:
                 return
@@ -282,11 +307,11 @@ class NBAAlertBot(commands.Bot):
         embed = build_alert_embed(hit, odds_pick)
 
         try:
-            photo_bytes = await self.fetch_player_photo_bytes(hit.player_id)
+            photo_bytes = await self.fetch_player_photo_bytes(hit.player_id, hit.team_abbr)
 
             if photo_bytes:
-                file = discord.File(fp=io.BytesIO(photo_bytes), filename=f"{hit.player_id}.png")
-                embed.set_thumbnail(url=f"attachment://{hit.player_id}.png")
+                file = discord.File(fp=io.BytesIO(photo_bytes), filename=f"player_{hit.player_id}.png")
+                embed.set_thumbnail(url=f"attachment://player_{hit.player_id}.png")
                 await channel.send(embed=embed, file=file)
             else:
                 embed.set_thumbnail(url=get_team_logo_url(hit.team_abbr))
@@ -311,18 +336,24 @@ class NBAAlertBot(commands.Bot):
             async with self.session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=12)) as resp:
                 raw = await resp.text()
                 if resp.status in (403, 429):
+                    failures = self.source_failures.get(source, 0) + 1
+                    self.source_failures[source] = failures
+                    delay = min(3600, (300 if resp.status == 403 else 120) * 2 ** min(failures - 1, 5))
                     try:
-                        delay = float(resp.headers.get("Retry-After", "120"))
+                        delay = max(delay, float(resp.headers.get("Retry-After", "0")))
                     except ValueError:
-                        delay = 120
-                    delay = max(60, min(delay, 900))
+                        pass
                     setattr(self, until_attr, time.monotonic() + delay)
                     log.warning("%s HTTP %s; pausing source for %.0fs", source, resp.status, delay)
                     return None
                 if resp.status != 200:
                     log.warning("%s HTTP %s: %s", source, resp.status, raw[:120])
                     return None
-                return json.loads(raw)  # ESPN/NBA sometimes use text/plain
+                data = json.loads(raw)
+                if not isinstance(data, dict):
+                    return None
+                self.source_failures[source] = 0
+                return data
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
             log.exception("%s fetch failed", source)
             return None
@@ -332,7 +363,8 @@ class NBAAlertBot(commands.Bot):
         data = await self.request_json(
             "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard", "ESPN"
         )
-        if data is not None:
+        if data is not None and isinstance(data.get("events"), list):
+            self.scoreboard_available = True
             games = []
             for event in data.get("events", []):
                 comp = (event.get("competitions") or [{}])[0]
@@ -343,6 +375,7 @@ class NBAAlertBot(commands.Bot):
                     "homeTeam": {"teamTricode": sides.get("home", {}).get("abbreviation", "")},
                     "awayTeam": {"teamTricode": sides.get("away", {}).get("abbreviation", "")},
                     "period": st.get("period", 0),
+                    "gameStatus": 2 if st.get("type", {}).get("state") == "in" else 0,
                     "gameClock": st.get("displayClock", ""),
                     "gameStatusText": st.get("type", {}).get("shortDetail", ""),
                     "_source": "ESPN",
@@ -352,7 +385,10 @@ class NBAAlertBot(commands.Bot):
         data = await self.request_json(
             "https://cdn.nba.com/static/json/liveData/scoreboard/todaysScoreboard_00.json", "NBA CDN"
         )
-        games = data.get("scoreboard", {}).get("games", []) if data else []
+        games = data.get("scoreboard", {}).get("games") if data else None
+        if not isinstance(games, list):
+            return []
+        self.scoreboard_available = True
         log.info("NBA CDN fallback: %d games", len(games))
         return games
 
@@ -428,7 +464,7 @@ class NBAAlertBot(commands.Bot):
             period = int(game.get("period", 0) or 0)
             clock = str(game.get("gameClock", "") or "")
 
-            if period not in {1, 2}:
+            if game.get("gameStatus") != 2 or period not in {1, 2}:
                 continue
 
             try:
@@ -437,6 +473,9 @@ class NBAAlertBot(commands.Bot):
                 log.exception("Could not fetch live box score for game %s", game_id)
                 continue
 
+            if not box or not box.get("game"):
+                self.boxscore_failures += 1
+                continue
             game_data = box.get("game", {}) or {}
             home = game_data.get("homeTeam", {}) or {}
             away = game_data.get("awayTeam", {}) or {}
