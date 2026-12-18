@@ -248,6 +248,7 @@ class NBAAlertBot(commands.Bot):
         if account is None:
             return
         matches = await probe("/v1/matches", {"sport": "basketball", "league": "nba", "status": "live", "limit": 10})
+        log.info("BigBalls matches response keys=%s", sorted(matches) if isinstance(matches, dict) else type(matches).__name__)
         rows = matches.get("data", []) if isinstance(matches, dict) else []
         if not isinstance(rows, list):
             log.warning("BigBalls unexpected match response shape")
@@ -259,13 +260,20 @@ class NBAAlertBot(commands.Bot):
             log.info("BigBalls match fields=%s status=%s period=%s clock=%s", sorted(row), row.get("status"), row.get("period"), row.get("clock"))
             if str(row.get("status", "")).lower() not in ("live", "in_progress", "inprogress"):
                 continue
-            game_id = row.get("game_id") or row.get("match_id") or row.get("id")
+            game_id = row.get("match_id") or row.get("id")
             if not game_id or not str(game_id).replace("-", "").isalnum():
                 continue
-            box = await probe("/v1/nba/games/" + str(game_id) + "/box")
+            box = await probe("/v1/live-stats/basketball/" + str(game_id) + "/players")
             if isinstance(box, dict):
                 data = box.get("data")
                 log.info("BigBalls box keys=%s data type=%s data fields=%s", sorted(box), type(data).__name__, sorted(data) if isinstance(data, dict) else (sorted(data[0]) if isinstance(data, list) and data and isinstance(data[0], dict) else []))
+                players = data.get("players", []) if isinstance(data, dict) else data
+                if isinstance(players, list):
+                    log.info("BigBalls live player count=%d", len(players))
+                    for player in players[:3]:
+                        if isinstance(player, dict):
+                            stats = player.get("stats", [])
+                            log.info("BigBalls live player sample: name=%s fields=%s stats=%s", player.get("name"), sorted(player), str(stats)[:1500])
                 meta = box.get("meta")
                 if isinstance(meta, dict):
                     log.info("BigBalls box timestamps: first=%s last=%s", meta.get("box_first_written_at"), meta.get("box_last_updated_at"))
