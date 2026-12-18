@@ -263,7 +263,6 @@ class NBAAlertBot(commands.Bot):
             if time.monotonic() < self.next_scoreboard_poll:
                 return
             self.poll_cycle += 1
-            log.info("Polling cycle started")
 
             if not DISCORD_CHANNEL_ID:
                 log.warning("DISCORD_CHANNEL_ID is not set. Skipping poll.")
@@ -271,6 +270,7 @@ class NBAAlertBot(commands.Bot):
 
             if time.monotonic() < min(self.espn_blocked_until, self.cdn_blocked_until):
                 return
+            log.info("Polling cycle started")
             self.scoreboard_available = False
             self.boxscore_failures = 0
             hits = await self.find_alert_hits()
@@ -356,9 +356,13 @@ class NBAAlertBot(commands.Bot):
                     return None
                 self.source_failures[source] = 0
                 return data
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-            self.provider_status[source] = "request failed"
-            log.exception("%s fetch failed", source)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            failures = self.source_failures.get(source, 0) + 1
+            self.source_failures[source] = failures
+            delay = min(3600, 300 * 2 ** min(failures - 1, 5))
+            setattr(self, until_attr, time.monotonic() + delay)
+            self.provider_status[source] = f"{type(exc).__name__}; cooldown {delay}s"
+            log.warning("%s %s; pausing source for %ds", source, type(exc).__name__, delay)
             return None
 
     async def fetch_live_scoreboard_games(self) -> List[dict]:
