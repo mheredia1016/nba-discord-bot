@@ -225,9 +225,57 @@ class NBAAlertBot(commands.Bot):
         self.next_scoreboard_poll = 0.0
         self.provider_status = {}
 
+    async def probe_bigballs(self) -> None:
+        key = os.getenv("BIGBALLS_API_KEY", "")
+        if not key:
+            return
+        assert self.session is not None
+        async def probe(path, params=None):
+            try:
+                async with self.session.get(
+                    "https://api.bigballsdata.com" + path,
+                    params=params, headers={"Authorization": "Bearer " + key},
+                    timeout=aiohttp.ClientTimeout(total=15), allow_redirects=False,
+                ) as response:
+                    log.info("BigBalls %s HTTP %s", path, response.status)
+                    if response.status != 200:
+                        return None
+                    return await response.json(content_type=None)
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                log.warning("BigBalls probe failed: %s", type(exc).__name__)
+                return None
+        account = await probe("/v1/user/me")
+        if account is None:
+            return
+        matches = await probe("/v1/matches", {"sport": "basketball", "league": "nba", "status": "live", "limit": 10})
+        rows = matches.get("data", []) if isinstance(matches, dict) else []
+        if not isinstance(rows, list):
+            log.warning("BigBalls unexpected match response shape")
+            return
+        log.info("BigBalls live match candidates: %d", len(rows))
+        for row in rows[:2]:
+            if not isinstance(row, dict):
+                continue
+            log.info("BigBalls match fields=%s status=%s period=%s clock=%s", sorted(row), row.get("status"), row.get("period"), row.get("clock"))
+            if str(row.get("status", "")).lower() not in ("live", "in_progress", "inprogress"):
+                continue
+            game_id = row.get("game_id") or row.get("match_id") or row.get("id")
+            if not game_id or not str(game_id).replace("-", "").isalnum():
+                continue
+            box = await probe("/v1/nba/games/" + str(game_id) + "/box")
+            if isinstance(box, dict):
+                data = box.get("data")
+                log.info("BigBalls box keys=%s data type=%s data fields=%s", sorted(box), type(data).__name__, sorted(data) if isinstance(data, dict) else (sorted(data[0]) if isinstance(data, list) and data and isinstance(data[0], dict) else []))
+                meta = box.get("meta")
+                if isinstance(meta, dict):
+                    log.info("BigBalls box timestamps: first=%s last=%s", meta.get("box_first_written_at"), meta.get("box_last_updated_at"))
+        if not rows:
+            log.info("BigBalls: no live matches returned; repeat during a game")
+
     async def setup_hook(self) -> None:
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
         self.poll_live_games.start()
+        await self.probe_bigballs()
 
     async def close(self) -> None:
         if self.session and not self.session.closed:
