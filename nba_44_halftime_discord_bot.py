@@ -5,6 +5,8 @@ import logging
 import os
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Dict, List, Optional, Set
 
 import aiohttp
@@ -52,6 +54,11 @@ DISCORD_TOKEN = os.getenv("DISCORD_BOT_TOKEN", "")
 DISCORD_CHANNEL_ID = int(os.getenv("DISCORD_CHANNEL_ID", "0"))
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "15"))
 DEBUG_STATS = os.getenv("DEBUG_STATS", "false").lower() == "true"
+
+HIGHLIGHTLY_API_KEY = os.getenv("HIGHLIGHTLY_API_KEY", "").strip()
+HIGHLIGHTLY_PRODUCT = os.getenv("HIGHLIGHTLY_PRODUCT", "all").lower()
+HIGHLIGHTLY_DAILY_LIMIT = max(0, int(os.getenv("HIGHLIGHTLY_DAILY_LIMIT", "0")))
+HIGHLIGHTLY_BASES = {"all": "https://sports.highlightly.net/nba", "nba": "https://nba.highlightly.net"}
 
 ODDS_API_KEY = os.getenv("ODDS_API_KEY", "")
 ODDS_API_BASE = "https://api.the-odds-api.com/v4/sports/basketball_nba"
@@ -224,6 +231,18 @@ class NBAAlertBot(commands.Bot):
         self.boxscore_failures = 0
         self.next_scoreboard_poll = 0.0
         self.provider_status = {}
+        self.highlightly_base = HIGHLIGHTLY_BASES.get(HIGHLIGHTLY_PRODUCT, HIGHLIGHTLY_BASES["all"])
+        self.highlightly_product_checked = False
+        self.highlightly_tier = "UNKNOWN"
+        self.highlightly_blocked_until = 0.0
+        self.highlightly_failures = 0
+        self.highlightly_usage_day = ""
+        self.highlightly_requests = 0
+        self.highlightly_budget_warned = False
+        self.highlightly_sample_checked = False
+        self.highlightly_team_logos = {}
+        self.highlightly_photo_cache = {}
+        self.highlightly_game_teams = {}
 
     async def probe_bigballs(self) -> None:
         key = os.getenv("BIGBALLS_API_KEY", "")
@@ -283,7 +302,10 @@ class NBAAlertBot(commands.Bot):
     async def setup_hook(self) -> None:
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
         self.poll_live_games.start()
-        await self.probe_bigballs()
+        if HIGHLIGHTLY_API_KEY:
+            log.info("Highlightly enabled as NBA data provider (key configured)")
+        else:
+            await self.probe_bigballs()
 
     async def close(self) -> None:
         if self.session and not self.session.closed:
@@ -324,7 +346,7 @@ class NBAAlertBot(commands.Bot):
                 log.warning("DISCORD_CHANNEL_ID is not set. Skipping poll.")
                 return
 
-            if time.monotonic() < min(self.espn_blocked_until, self.cdn_blocked_until):
+            if not HIGHLIGHTLY_API_KEY and time.monotonic() < min(self.espn_blocked_until, self.cdn_blocked_until):
                 return
             log.info("Polling cycle started")
             self.scoreboard_available = False
@@ -363,6 +385,14 @@ class NBAAlertBot(commands.Bot):
         embed = build_alert_embed(hit, odds_pick)
 
         try:
+            if hit.source == "Highlightly":
+                logo = self.highlightly_team_logos.get(hit.team_abbr) or get_team_logo_url(hit.team_abbr)
+                photo = await self.highlightly_player_photo(hit.player_id)
+                embed.set_footer(text=hit.team_abbr, icon_url=logo)
+                embed.set_thumbnail(url=photo or logo)
+                await channel.send(embed=embed)
+                log.info("Sent alert for %s", hit.dedupe_key)
+                return True
             photo_bytes = await self.fetch_player_photo_bytes(hit.player_id, hit.team_abbr, hit.source)
 
             if photo_bytes:
@@ -421,7 +451,279 @@ class NBAAlertBot(commands.Bot):
             log.warning("%s %s; pausing source for %ds", source, type(exc).__name__, delay)
             return None
 
+    def highlightly_budget(self) -> int:
+        # Default to a small trial budget until the API reports a paid tier.
+        if HIGHLIGHTLY_DAILY_LIMIT:
+            return HIGHLIGHTLY_DAILY_LIMIT
+        return 5000 if self.highlightly_tier in {"PRO", "ULTRA", "MEGA"} else 85
+
+    def highlightly_interval(self) -> int:
+        return 60 if self.highlightly_budget() > 100 else 300
+
+    async def highlightly_request(self, path: str, params=None, allow_product_check=False):
+        assert self.session is not None
+        day = datetime.now(timezone.utc).date().isoformat()
+        if day != self.highlightly_usage_day:
+            self.highlightly_usage_day = day
+            self.highlightly_requests = 0
+            self.highlightly_budget_warned = False
+        if time.monotonic() < self.highlightly_blocked_until:
+            return None
+        if self.highlightly_requests >= self.highlightly_budget():
+            if not self.highlightly_budget_warned:
+                log.warning("Highlightly local daily request budget reached (%d); pausing until next UTC day", self.highlightly_budget())
+                self.highlightly_budget_warned = True
+            self.provider_status["Highlightly"] = "local daily budget reached"
+            return None
+        self.highlightly_requests += 1
+        try:
+            async with self.session.get(
+                self.highlightly_base + path,
+                params=params,
+                headers={"x-rapidapi-key": HIGHLIGHTLY_API_KEY, "Accept": "application/json"},
+                timeout=aiohttp.ClientTimeout(total=12),
+                allow_redirects=False,
+            ) as resp:
+                status = resp.status
+                self.provider_status["Highlightly"] = f"HTTP {status}"
+                log.info("Highlightly %s HTTP %s (local requests %d/%d)", path, status, self.highlightly_requests, self.highlightly_budget())
+                if status == 200:
+                    payload = await resp.json(content_type=None)
+                    self.highlightly_failures = 0
+                    if path == "/matches":
+                        self.highlightly_product_checked = True
+                    return payload
+                # The two official bases require different product entitlements.
+                # Try the other documented product once, never to evade rate limits.
+                if status in (401, 403, 404) and allow_product_check and not self.highlightly_product_checked:
+                    self.highlightly_product_checked = True
+                    self.highlightly_base = next(base for base in HIGHLIGHTLY_BASES.values() if base != self.highlightly_base)
+                    log.info("Checking alternate official Highlightly product endpoint")
+                elif status in (401, 403, 429) or status >= 500:
+                    self.highlightly_failures += 1
+                    delay = min(3600, 300 * 2 ** min(self.highlightly_failures - 1, 4))
+                    try:
+                        delay = max(delay, float(resp.headers.get("Retry-After", "0")))
+                    except ValueError:
+                        pass
+                    self.highlightly_blocked_until = time.monotonic() + delay
+                    log.warning("Highlightly HTTP %d; cooling down for %.0fs", status, delay)
+                    return None
+                else:
+                    return None
+            return await self.highlightly_request(path, params=params)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            self.highlightly_failures += 1
+            delay = min(3600, 300 * 2 ** min(self.highlightly_failures - 1, 4))
+            self.highlightly_blocked_until = time.monotonic() + delay
+            self.provider_status["Highlightly"] = type(exc).__name__
+            log.warning("Highlightly %s; cooling down for %ds", type(exc).__name__, delay)
+            return None
+
+    async def highlightly_matches(self, date: str):
+        rows = []
+        offset = 0
+        while True:
+            payload = await self.highlightly_request("/matches", {
+                "league": "NBA", "date": date, "timezone": "America/Chicago",
+                "limit": 100, "offset": offset,
+            }, allow_product_check=True)
+            if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                return None
+            tier = str((payload.get("plan") or {}).get("tier", "")).upper()
+            if tier:
+                self.highlightly_tier = tier
+            batch = payload["data"]
+            rows.extend(row for row in batch if isinstance(row, dict) and row.get("league") == "NBA")
+            total = (payload.get("pagination") or {}).get("totalCount", len(batch))
+            offset += len(batch)
+            if not batch or offset >= int(total or 0):
+                break
+        return rows
+
+    @staticmethod
+    def highlightly_clock(value) -> str:
+        # The documented clock is numeric but its units are not specified.
+        # Do not display a potentially incorrect minutes/seconds conversion.
+        if isinstance(value, str) and ":" in value:
+            return value
+        return ""
+
+    @staticmethod
+    def normalize_highlightly_game(row: dict) -> dict:
+        state = row.get("state") or {}
+        status = str(state.get("description") or "")
+        try:
+            period = int(state.get("period") or 0)
+        except (ValueError, TypeError):
+            period = 0
+        if status.casefold() == "half time":
+            period = 2
+        active = status.casefold() in {"in progress", "end period", "half time"} and period in (1, 2)
+        return {
+            "gameId": str(row.get("id") or ""),
+            "homeTeam": {"teamTricode": (row.get("homeTeam") or {}).get("abbreviation", "")},
+            "awayTeam": {"teamTricode": (row.get("awayTeam") or {}).get("abbreviation", "")},
+            "period": period,
+            "gameStatus": 2 if active else 0,
+            "gameClock": NBAAlertBot.highlightly_clock(state.get("clock")),
+            "gameStatusText": "Halftime" if status.casefold() == "half time" else f"Q{period} • {status}",
+            "_source": "Highlightly",
+        }
+
+    @staticmethod
+    def parse_highlightly_box(payload, team_ids=None) -> dict:
+        if not isinstance(payload, list) or len(payload) != 2:
+            return {}
+        result = {"game": {"homeTeam": {"players": []}, "awayTeam": {"players": []}}}
+        names = {
+            "Total Assists": "assists",
+            "Total Rebounds": "reboundsTotal",
+            "Total Points Scored": "points",
+            "Successful 3PT Field Goals": "threePointersMade",
+            "Total Minutes Played": "minutes",
+        }
+        for index, group in enumerate(payload):
+            if not isinstance(group, dict) or not isinstance(group.get("boxScores"), list):
+                return {}
+            key = ("homeTeam", "awayTeam")[index]
+            group_id = str((group.get("team") or {}).get("id") or "")
+            if team_ids and group_id:
+                if group_id == team_ids[0]:
+                    key = "homeTeam"
+                elif group_id == team_ids[1]:
+                    key = "awayTeam"
+                else:
+                    return {}
+            for row in group["boxScores"]:
+                if not isinstance(row, dict):
+                    continue
+                player = row.get("player") or {}
+                if not player.get("id") or not player.get("name"):
+                    continue
+                stats = {}
+                for item in row.get("statistics") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    name = names.get(item.get("name"))
+                    if not name:
+                        continue
+                    try:
+                        number = float(item.get("value"))
+                        if number < 0:
+                            continue
+                        stats[name] = str(number).removesuffix(".0") if name == "minutes" else int(number)
+                    except (ValueError, TypeError, OverflowError):
+                        continue
+                if not any(k in stats for k in ("assists", "reboundsTotal", "points", "threePointersMade")):
+                    continue
+                result["game"][key]["players"].append({
+                    "personId": str(player["id"]),
+                    "firstName": str(player["name"]),
+                    "familyName": "",
+                    "statistics": stats,
+                })
+        if not all(result["game"][side]["players"] for side in ("homeTeam", "awayTeam")):
+            return {}
+        return result
+
+    async def highlightly_box(self, game_id: str) -> dict:
+        if not game_id.isdigit():
+            return {}
+        payload = await self.highlightly_request("/box-score/" + game_id)
+        result = self.parse_highlightly_box(payload, self.highlightly_game_teams.get(game_id))
+        if not result:
+            log.warning("Highlightly box score %s unavailable or unexpected schema", game_id)
+            return {}
+        players = [p for side in result["game"].values() for p in side["players"]]
+        log.info("Highlightly box score %s: %d players; AST/REB/PTS/3PM fields present on %d players",
+                 game_id, len(players), sum(all(k in p["statistics"] for k in ("assists", "reboundsTotal", "points", "threePointersMade")) for p in players))
+        if not self.highlightly_sample_checked:
+            self.highlightly_sample_checked = True
+            sample = next((p for p in players if all(k in p["statistics"] for k in ("assists", "reboundsTotal", "points", "threePointersMade"))), players[0])
+            log.info("Highlightly sample player: %s stats=%s", sample["firstName"], sample["statistics"])
+        return result
+
+    async def highlightly_player_photo(self, player_id: str) -> Optional[str]:
+        # Highlightly ids are not NBA/ESPN ids. Use its documented profile logo.
+        if player_id in self.highlightly_photo_cache:
+            return self.highlightly_photo_cache[player_id]
+        if not player_id.isdigit() or self.highlightly_budget() <= 100:
+            return None
+        if self.highlightly_requests >= self.highlightly_budget() - 50:
+            return None
+        payload = await self.highlightly_request("/players/" + player_id)
+        if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+            return None
+        url = payload[0].get("logo")
+        url = url if isinstance(url, str) and url.startswith("https://") else None
+        self.highlightly_photo_cache[player_id] = url
+        return url
+
+    async def fetch_highlightly_games(self) -> List[dict]:
+        now = datetime.now(ZoneInfo("America/Chicago"))
+        # Keep late West Coast games in the prior evening's schedule.
+        date = (now.date() - timedelta(days=1) if now.hour < 4 else now.date()).isoformat()
+        rows = await self.highlightly_matches(date)
+        self.next_scoreboard_poll = time.monotonic() + self.highlightly_interval()
+        if rows is None:
+            self.next_scoreboard_poll = max(self.next_scoreboard_poll, self.highlightly_blocked_until)
+            return []
+        self.scoreboard_available = True
+        games = []
+        for row in rows:
+            game = self.normalize_highlightly_game(row)
+            if not game["gameId"]:
+                continue
+            ids = tuple(str((row.get(side) or {}).get("id") or "") for side in ("homeTeam", "awayTeam"))
+            if all(ids):
+                self.highlightly_game_teams[game["gameId"]] = ids
+            for side in ("homeTeam", "awayTeam"):
+                team = row.get(side) or {}
+                logo = team.get("logo")
+                if isinstance(logo, str) and logo.startswith("https://"):
+                    self.highlightly_team_logos[normalize_team(team.get("abbreviation"))] = logo
+            games.append(game)
+        active = sum(g["gameStatus"] == 2 for g in games)
+        log.info("Highlightly scoreboard: %d NBA games, %d in first-half window, plan=%s, next active poll=%ds",
+                 len(games), active, self.highlightly_tier, self.highlightly_interval())
+        if not active:
+            delay = 300 if self.highlightly_budget() > 100 else 1800
+            # Poll closer to the next listed tip-off rather than hammering all day.
+            scheduled = []
+            for row in rows:
+                if (row.get("state") or {}).get("description") != "Scheduled":
+                    continue
+                try:
+                    tip = datetime.fromisoformat(str(row["date"]).replace("Z", "+00:00"))
+                    scheduled.append(max(60, (tip - now).total_seconds()))
+                except (KeyError, ValueError, TypeError):
+                    continue
+            if scheduled:
+                delay = max(self.highlightly_interval(), min(delay, min(scheduled)))
+            self.next_scoreboard_poll = time.monotonic() + delay
+            # One historical box score verifies access even when no game is live.
+            # It is never fed into find_alert_hits or Discord.
+            if not self.highlightly_sample_checked:
+                self.highlightly_sample_checked = True
+                finished = [row for row in rows if (row.get("state") or {}).get("description") == "Finished"]
+                if not finished:
+                    previous = (datetime.fromisoformat(date).date() - timedelta(days=1)).isoformat()
+                    past = await self.highlightly_matches(previous)
+                    finished = [row for row in past or [] if (row.get("state") or {}).get("description") == "Finished"]
+                if finished:
+                    log.info("Highlightly historical box score diagnostic (no Discord alerts)")
+                    self.highlightly_sample_checked = False
+                    await self.highlightly_box(str(finished[0].get("id") or ""))
+                    self.highlightly_sample_checked = True
+                else:
+                    log.info("Highlightly diagnostic: no finished game available; will verify during next live first half")
+                    self.highlightly_sample_checked = False
+        return games
+
     async def fetch_live_scoreboard_games(self) -> List[dict]:
+        if HIGHLIGHTLY_API_KEY:
+            return await self.fetch_highlightly_games()
         # ESPN is primary; NBA CDN is only a fallback.
         data = await self.request_json(
             "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard", "ESPN"
@@ -456,6 +758,8 @@ class NBAAlertBot(commands.Bot):
         return games
 
     async def fetch_live_box_score_json(self, game_id: str, source: str = "ESPN") -> dict:
+        if source == "Highlightly":
+            return await self.highlightly_box(game_id)
         if source != "ESPN":
             return await self.request_json(
                 f"https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json", "NBA CDN"
@@ -510,7 +814,7 @@ class NBAAlertBot(commands.Bot):
             return []
 
         hits: List[PlayerHit] = []
-        if self.scoreboard_available and not any(g.get("gameStatus") == 2 and int(g.get("period") or 0) <= 2 for g in games):
+        if not HIGHLIGHTLY_API_KEY and self.scoreboard_available and not any(g.get("gameStatus") == 2 and int(g.get("period") or 0) <= 2 for g in games):
             self.next_scoreboard_poll = time.monotonic() + 60
 
         for game in games:
@@ -838,8 +1142,9 @@ async def ping(ctx: commands.Context) -> None:
 
 @bot.command()
 async def health(ctx: commands.Context) -> None:
+    provider = f"Highlightly ({bot.highlightly_tier}); local usage {bot.highlightly_requests}/{bot.highlightly_budget()} today; active poll {bot.highlightly_interval()}s" if HIGHLIGHTLY_API_KEY else f"ESPN / NBA CDN; poll {POLL_SECONDS}s"
     await ctx.send(
-        f"Watching live NBA games every {POLL_SECONDS}s. "
+        f"NBA data: {provider}. "
         f"Team filter: {', '.join(sorted(TEAM_FILTER)) or 'none'}. "
         f"Debug stats: {DEBUG_STATS}. "
         f"Odds API: {'set' if bool(ODDS_API_KEY) else 'missing'}. "
